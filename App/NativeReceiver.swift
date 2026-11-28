@@ -130,7 +130,8 @@ final class NativeReceiver {
                         targetAddress: configuration.zeehoAutomaticAddress ? "" : target, phone: legacyPhone,
                         onState: { [weak self] in self?.onZeehoState?($0) },
                         onLog: { [weak self] in self?.log($0) },
-                        requestKeyframe: { [weak self] in self?.requestKeyFrame(reason: "极核 6.2 寸解码恢复") })
+                        requestKeyframe: { [weak self] in self?.requestKeyFrame(reason: "极核 6.2 寸解码恢复") },
+                        onInput: { [weak self] in self?.handleZeeho62Input($0) })
                 } else {
                     self.zeeho.start(localAddress: configuration.address,
                         targetAddress: configuration.zeehoAutomaticAddress ? "" : target,
@@ -348,6 +349,84 @@ final class NativeReceiver {
             }
         }
     }
+    private var zeehoTouchPoints: [Int: TouchPoint] = [:]
+    private var zeehoLastButton: [Int: TimeInterval] = [:]
+
+    /// 极核 6.2 寸投屏期间，车把按键/仪表触摸由 Zeeho62Legacy 会话上报。
+    private func handleZeeho62Input(_ event: Zeeho62Legacy.InputEvent) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            switch event {
+            case let .button(code, type):
+                self.handleZeehoButton(code: code, type: type)
+            case let .touch(x, y, slot, down):
+                self.handleZeehoTouch(x: x, y: y, slot: slot, down: down)
+            }
+        }
+    }
+
+    private func handleZeehoButton(code: Int, type: Int) {
+        guard type != 0 else { return } // EC_BTN_TYPE_UP
+        let now = ProcessInfo.processInfo.systemUptime
+        if let last = zeehoLastButton[code], now - last < 0.25 { return }
+        zeehoLastButton[code] = now
+        if code == 0x1301 { // EC_BTN_KEY_TELEPHONY_HANGUP
+            pressTelephonyDrop()
+            return
+        }
+        guard let control = Self.carPlayControl(forZeehoButton: code) else {
+            log("极核按键 0x" + String(format: "%04X", UInt16(truncatingIfNeeded: code)) + " 暂无 CarPlay 映射")
+            return
+        }
+        press(control)
+    }
+
+    /// ECSDK `ECBtnCode` -> CarPlay HID action.
+    private static func carPlayControl(forZeehoButton code: Int) -> CarPlayControl? {
+        switch code {
+        case 0x1020, 0x1070, 0x1080, 0x1201, 0x2010: // 导航/模式/前台/平行世界主页/系统主页
+            return .home
+        case 0x1090, 0x1202, 0x2012: // 应用返回/平行世界返回/系统返回
+            return .back
+        case 0x1030, 0x1010: // 语音助手/对讲
+            return .siri
+        case 0x1040, 0x1043, 0x1044, 0x1047: // 播放/暂停/停止/播放暂停
+            return .playPause
+        case 0x1041:
+            return .next
+        case 0x1042:
+            return .previous
+        case 0x1060, 0x1062, 0x1101, 0x1103, 0x1105: // 左上/左下/焦点后/左/上
+            return .knobPrevious
+        case 0x1061, 0x1063, 0x1102, 0x1104, 0x1106: // 右上/右下/焦点前/右/下
+            return .knobNext
+        case 0x1107: // 焦点确认
+            return .select
+        case 0x1300: // 接听
+            return .hookSwitch
+        default:
+            return nil
+        }
+    }
+
+    private func pressTelephonyDrop() {
+        guard let media = activeMedia else { return }
+        media.pressHID(CarPlayInfo.HID.telephony,
+                       Data([CarPlayInfo.TelephonyKey.drop.rawValue]), release: Data([0]))
+    }
+
+    private func handleZeehoTouch(x: Int, y: Int, slot: Int, down: Bool) {
+        if down {
+            let size = displaySize ?? (width: 1024, height: 480)
+            zeehoTouchPoints[slot] = TouchPoint(id: 1_000 + slot,
+                x: min(max(Double(x) / Double(max(size.width, 1)), 0), 1),
+                y: min(max(Double(y) / Double(max(size.height, 1)), 0), 1))
+        } else {
+            zeehoTouchPoints.removeValue(forKey: slot)
+        }
+        touches(source: "zeeho62", Array(zeehoTouchPoints.values))
+    }
+
     /// Day/night appearance for CarPlay. Remembered across sessions and sent once the event channel is up.
     func setNightMode(_ night: Bool) {
         queue.async { [weak self] in
